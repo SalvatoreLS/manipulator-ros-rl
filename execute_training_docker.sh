@@ -284,12 +284,6 @@ sleep 2
 echo -e "${CYAN}3. Starting simulation (Gazebo + optional RViz)...${NC}"
 
 # Override with FRANKA_GZ_WORLD=empty.sdf to run in real time.
-GZ_WORLD=empty.sdf to fall back to the stock real-time world.
-#
-# The world ships in this repository (config/worlds/), not in the vcs-fetched
-# franka_gazebo_bringup: anything dropped into src/franka_ros2/ is gitignored as
-# third-party and would not survive a fresh clone.  The bringup share directory is
-# still checked second, so an existing install that has it there keeps working.
 GZ_WORLD="${FRANKA_GZ_WORLD:-}"
 if [[ -z "$GZ_WORLD" ]]; then
     if [[ -f "$WORKDIR/config/worlds/rl_empty.sdf" ]]; then

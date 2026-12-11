@@ -1,8 +1,8 @@
-version: '3.8'
-
 services:
   franka-rl:
     build: .
+    image: franka-rl:slim
+    init: true
     container_name: franka_ros2_rl
     network_mode: host
     environment:
@@ -13,10 +13,3 @@ services:
       - .:/ros2_rl_ws
     stdin_open: true
     tty: true
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]

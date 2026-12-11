@@ -20,9 +20,9 @@ up in **[docs/DESIGN.md](docs/DESIGN.md)**.
 ## Status
 
 Three seeds reach **99.8%** of unseen targets within 2 cm in the training environment, and
-**147 of 150** in Gazebo. Stable-Baselines3 SAC gives matching results.
+**148 of 150** in Gazebo with `ros2_control`. Stable-Baselines3 SAC gives matching results.
 
-Not yet re-run: the full Docker stack with `ros2_control`, and real hardware. See
+Nothing has been run on real hardware. See
 [docs/RESULTS.md](docs/RESULTS.md) for the full results and limitations.
 
 ---
@@ -77,21 +77,22 @@ python3 scripts/validate_gazebo.py --launch-sim \
 
 ### Full stack
 
-This runs inside the container.
+This runs inside the container. The image is about 4.4 GB and includes CPU-only PyTorch;
+RViz is left out. GPU training is faster outside Docker.
 
 ```bash
 # 1. Fetch the third-party ROS 2 sources
 vcs import src < src/deps.repos
 git -C src/libfranka submodule update --init --recursive
 
-# 2. Build and enter the container (X11 for the Gazebo GUI)
+# 2. Build and enter the container
 xhost +local:docker
 docker compose build
 docker compose up -d
 docker exec -it franka_ros2_rl bash
 
 # 3. Build the workspace (inside the container)
-colcon build --symlink-install
+colcon build
 source install/setup.bash
 
 # 4. Train — starts the bridge, Gazebo and the training run

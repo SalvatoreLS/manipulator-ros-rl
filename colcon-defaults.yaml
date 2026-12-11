@@ -1,0 +1,11 @@
+build:
+  symlink-install: true
+  cmake-args: [-DBUILD_TESTING=OFF]
+  packages-select:
+    - franka_description
+    - franka_msgs
+    - franka_gazebo_bringup
+    - franka_mobile_sensors
+    - olv_module_descriptions
+    - distance_based_rl
+    - keyboard_movement

@@ -23,17 +23,20 @@ The two implementations agree, which is the purpose of the Stable-Baselines3 run
 
 ## Gazebo
 
-50 random targets per seed through `ManipulatorEnv`, with Gazebo physics.
+50 random targets per seed, with Gazebo physics and the `ros2_control`
+`forward_position_controller`, in the Docker image.
 
 | SAC seed | 10 cm | 5 cm | 2 cm | Held 2 cm | Mean distance | Worst |
 |---|---|---|---|---|---|---|
-| 0 | 100% | 98% | 96% | 96% | 0.60 cm | 6.4 cm |
-| 1 | 100% | 100% | 100% | 100% | 0.51 cm | 1.6 cm |
-| 2 | 100% | 100% | 98% | 92% | 0.60 cm | 4.4 cm |
+| 0 | 100% | 100% | 100% | 100% | 0.48 cm | 1.8 cm |
+| 1 | 100% | 100% | 100% | 100% | 0.50 cm | 1.6 cm |
+| 2 | 96% | 96% | 96% | 96% | 1.17 cm | 24.9 cm |
 
-Overall 147 of 150 targets were reached within 2 cm. Sending zero actions reached 0 of 10
-within 10 cm. The computed flange position matched Gazebo's link pose in 8 random
-configurations.
+Overall 148 of 150 targets were reached within 2 cm.
+
+Without Docker, using Gazebo's own joint position controller, the result was 147 of 150.
+Sending zero actions there reached 0 of 10 within 10 cm. The computed flange position
+matched Gazebo's link pose in 8 random configurations.
 
 ## Throughput
 
@@ -61,9 +64,6 @@ python3 scripts/validate_gazebo.py --launch-sim \
 
 ## Limitations
 
-- **Gazebo check does not use `ros2_control`.** `validate_gazebo.py --launch-sim` drives the
-  joints with Gazebo's velocity-tracking position controller. The full Docker stack with
-  `forward_position_controller` has not been re-run since these changes.
 - **No dynamics in training.** The model is geometric; randomised tracking is the only
   allowance for real arm behaviour.
 - **No self-collision.** Neither environment checks it. Only floor clearance is enforced, and

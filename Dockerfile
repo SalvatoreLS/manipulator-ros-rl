@@ -1,61 +1,38 @@
-FROM osrf/ros:humble-desktop-full
+FROM ros:humble-ros-base
 
-# Install Gazebo/Franka and build dependencies
-RUN apt-get update && apt-get install -y \
-    ros-humble-ros-gz \
-    ros-humble-ros2-control \
-    ros-humble-ros2-controllers \
-    ros-humble-franka-description \
-    ros-humble-pinocchio \
-    libpoco-dev \
-    python3-vcstool \
-    python3-pip \
-    ros-humble-ament-cmake-clang-format \
-    ros-humble-ament-cmake-clang-tidy \
-    ros-humble-moveit \
-    ros-humble-moveit-core \
-    ros-humble-moveit-ros-planning \
-    ros-humble-moveit-ros-planning-interface \
-    ros-humble-moveit-kinematics \
-    ros-humble-moveit-planners-ompl \
-    ros-humble-moveit-ros-move-group \
-    ros-humble-moveit-ros-visualization \
-    ros-humble-gz-ros2-control \
-    ros-humble-controller-manager \
-    ros-humble-moveit-msgs \
-    ros-humble-moveit-core \
-    ros-humble-moveit-ros-planning \
-    ros-humble-moveit-ros-planning-interface \
-    ros-humble-moveit-ros-move-group \
-    ros-humble-moveit-core \
-    ros-humble-moveit-ros-planning \
-    ros-humble-moveit-ros-planning-interface \
-    ros-humble-moveit-kinematics \
-    ros-humble-moveit-planners-ompl \
-    ros-humble-moveit-simple-controller-manager \
-    ros-humble-moveit-ros-visualization \
-    ros-humble-joint-trajectory-controller \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        procps \
+        python3-pip \
+        ros-humble-control-msgs \
+        ros-humble-controller-manager \
+        ros-humble-gz-ros2-control \
+        ros-humble-joint-state-broadcaster \
+        ros-humble-position-controllers \
+        ros-humble-robot-state-publisher \
+        ros-humble-ros-gz-bridge \
+        ros-humble-ros-gz-sim \
+        ros-humble-ros2controlcli \
+        ros-humble-tf2-ros \
+        ros-humble-xacro \
     && rm -rf /var/lib/apt/lists/*
 
-# colcon needs packaging >= 24 with the setuptools in the base image.
-RUN pip3 install "packaging>=24.0"
+# CPU by default. For GPU: --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu128
+# Newer stable-baselines3 releases replace the pinned torch with a multi-GB CUDA build.
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cpu
+RUN pip3 install --no-cache-dir torch==2.7.0 --index-url "$TORCH_INDEX" \
+    && pip3 freeze | grep '^torch==' > /tmp/constraints.txt \
+    && pip3 install --no-cache-dir -c /tmp/constraints.txt --extra-index-url "$TORCH_INDEX" \
+        "packaging>=24.0" \
+        gymnasium \
+        keyboard \
+        pynput \
+        stable-baselines3==2.8.0 \
+        tensorboard \
+        tqdm
 
-# Pinned: newer CUDA wheels exceed what the host driver supports.
-RUN pip3 install \
-    "torch==2.7.0+cu128" \
-    "torchvision==0.22.0+cu128" \
-    "torchaudio==2.7.0+cu128" \
-    --index-url https://download.pytorch.org/whl/cu128
-
-# Install RL Python stack
-RUN pip3 install \
-    gymnasium \
-    stable-baselines3 \
-    shimmy \
-    tensorboard \
-    tqdm \
-    keyboard \
-    pynput
+# Builds only the packages the simulation needs.
+COPY colcon-defaults.yaml /etc/colcon-defaults.yaml
+ENV COLCON_DEFAULTS_FILE=/etc/colcon-defaults.yaml
 
 WORKDIR /ros2_rl_ws
 
