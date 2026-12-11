@@ -7,7 +7,6 @@ import numpy as np
 import torch
 import tempfile
 
-# Add parent directory to path to import modules
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from distance_based_rl.agent.sac_agent import GaussianPolicy, ReplayBuffer, SACAgent
@@ -93,8 +92,15 @@ class TestReplayBuffer:
                 False
             )
 
-        # Buffer should only hold last 3 items
         assert len(buffer) == 3
+
+    def test_push_batch_wraps_around(self):
+        buffer = ReplayBuffer(5)
+        for start in (0, 3):
+            x = np.arange(start, start + 3, dtype=np.float32)[:, None]
+            buffer.push_batch(x, x, x[:, 0], x, np.zeros(3))
+        assert len(buffer) == 5
+        assert sorted(buffer._arrays['rewards']) == [1, 2, 3, 4, 5]
 
     def test_replay_buffer_sample(self):
         """Test sampling from buffer."""
@@ -190,7 +196,6 @@ class TestSACAgent:
         action_dim = 7
         agent = SACAgent(state_dim, action_dim, buffer_size=100)
 
-        # Fill buffer with random transitions
         for _ in range(50):
             state = np.random.randn(state_dim)
             action = np.random.randn(action_dim)
@@ -200,9 +205,10 @@ class TestSACAgent:
 
             agent.replay_buffer.push(state, action, reward, next_state, done)
 
-        # Should not raise error
-        agent.optimize(batch_size=16)
-        assert True  # If no exception, test passes
+        before = [p.clone() for p in agent.policy.parameters()]
+        metrics = agent.optimize(batch_size=16)
+        assert all(np.isfinite(v) for v in metrics.values())
+        assert any(not torch.equal(a, b) for a, b in zip(before, agent.policy.parameters()))
 
     def test_sac_agent_save_load_model(self):
         """Test saving and loading agent model."""
@@ -211,7 +217,6 @@ class TestSACAgent:
 
         agent = SACAgent(state_dim, action_dim, hidden_dim=256, lr=3e-4)
 
-        # Fill buffer with some data before saving
         for _ in range(10):
             agent.replay_buffer.push(
                 np.random.randn(state_dim),
@@ -224,15 +229,12 @@ class TestSACAgent:
         with tempfile.TemporaryDirectory() as tmpdir:
             model_path = os.path.join(tmpdir, 'test_model.pt')
 
-            # Save model
             agent.save_model(model_path)
             assert os.path.exists(model_path), "Model file not created"
 
-            # Create new agent and load model
             agent2 = SACAgent(state_dim, action_dim)
             agent2.load_model(model_path)
 
-            # Verify loaded weights match
             for p1, p2 in zip(agent.policy.parameters(), agent2.policy.parameters()):
                 assert torch.allclose(p1, p2), "Loaded model weights don't match"
 
@@ -242,7 +244,6 @@ class TestSACAgent:
 
         assert agent.get_buffer_size() == 0
 
-        # Add some transitions
         for i in range(5):
             agent.replay_buffer.push(
                 np.random.randn(6),
@@ -263,10 +264,10 @@ class TestTrainingConfig:
         config = TrainingConfig()
 
         assert config.num_episodes == 1000
-        assert config.max_steps_per_episode == 500
+        assert config.max_steps_per_episode == 100
         assert config.batch_size == 256
         assert config.learning_rate == 3e-4
-        assert config.buffer_size == 10000
+        assert config.buffer_size == 50000
 
     def test_config_custom_values(self):
         """Test configuration with custom values."""
@@ -294,14 +295,11 @@ class TestTrainingConfig:
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = os.path.join(tmpdir, 'config.json')
 
-            # Save config
             config1.save(config_path)
             assert os.path.exists(config_path), "Config file not created"
 
-            # Load config
             config2 = TrainingConfig.load(config_path)
 
-            # Verify values match
             assert config2.num_episodes == 100
             assert config2.batch_size == 64
             assert config2.learning_rate == 5e-4

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run the multi-seed evidence sweep behind docs/RESULTS.md.
+# Run the multi-seed sweep in full Gazebo.
 #
 # Each run is a full training against its own headless Gazebo, started by
 # execute_training_docker.sh.  Runs land in:
@@ -11,10 +11,6 @@
 # and Gazebo transport never mix.  Per-run console output goes to <run>/console.log.
 #
 # Must be run INSIDE the container:   docker exec -it franka_ros2_rl bash
-#
-# Sizing note: the environment runs at ~2.9 steps/s (the controller round-trip
-# dominates, not compute).  The defaults below are ~22.5k steps ≈ 2.1 h per run;
-# with --parallel 3 the whole 6-run sweep is roughly 4-5 h.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,7 +18,7 @@ WORKDIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 SEEDS=(0 1 2)
 NUM_EPISODES=150
-MAX_STEPS=150
+MAX_STEPS=100
 RUNS_DIR="output/runs"
 WITH_SB3="true"
 SB3_TOTAL_STEPS=""
@@ -45,7 +41,7 @@ Usage: ./scripts/run_experiments.sh [options]
   -h, --help             Show this help
 
 After it finishes:
-  python3 scripts/plot_results.py --runs-dir ${RUNS_DIR} --out-dir docs/figures
+  tensorboard --logdir ${RUNS_DIR}
 EOF
 }
 
@@ -152,6 +148,6 @@ for (( i = 0; i < ${#JOBS[@]}; i += PARALLEL )); do
 done
 
 echo "Sweep complete (${TOTAL_FAILED} failed run(s))."
-echo "Render the figures with:"
-echo "  python3 scripts/plot_results.py --runs-dir ${RUNS_DIR} --out-dir docs/figures"
+echo "Inspect the curves with:"
+echo "  tensorboard --logdir ${RUNS_DIR}"
 exit $(( TOTAL_FAILED > 0 ? 1 : 0 ))

@@ -69,31 +69,14 @@ class QNetwork(nn.Module):
 
 
 class ReplayBuffer:
-    """
-    Circular replay buffer backed by pre-allocated contiguous NumPy arrays.
-
-    Compared to a Python-list buffer this gives:
-      - O(1) insertion (no Python object allocation per transition)
-      - Fast batch sampling via np.random.randint + fancy indexing instead of
-        random.sample on a list of tuples followed by zip(*batch) and repeated
-        np.asarray calls.
-      - Thread-safe push / sample via a threading.Lock so that gradient updates
-        can run concurrently with the environment step.
-
-    Arrays are allocated lazily on the first push() call so the constructor does
-    not need the state / action dimensions.
-    """
+    """Thread-safe circular replay buffer, allocated on the first push."""
 
     def __init__(self, capacity: int):
         self.capacity = capacity
         self._lock = threading.Lock()
-        self._arrays = None   # allocated on first push
-        self._ptr  = 0
+        self._arrays = None
+        self._ptr = 0
         self._size = 0
-
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
 
     @staticmethod
     def _to_vector(state) -> np.ndarray:
@@ -112,12 +95,7 @@ class ReplayBuffer:
             dones       = np.zeros(c,               dtype=np.float32),
         )
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-
     def push(self, state, action=None, reward=None, next_state=None, done=None):
-        # Unwrap StateActionReward / any object with as_replay_tuple()
         if action is None and hasattr(state, 'as_replay_tuple') and callable(state.as_replay_tuple):
             state, action, reward, next_state, done = state.as_replay_tuple()
 
@@ -138,15 +116,24 @@ class ReplayBuffer:
             self._ptr  = (p + 1) % self.capacity
             self._size = min(self._size + 1, self.capacity)
 
-    def sample(self, batch_size: int):
-        """
-        Return a random batch as five NumPy arrays.
-
-        Fancy indexing always produces a copy, so the returned arrays are
-        independent of the buffer and safe to use outside the lock.
-        """
+    def push_batch(self, states, actions, rewards, next_states, dones):
+        n = len(states)
         with self._lock:
+            if self._arrays is None:
+                self._alloc(states.shape[1], actions.shape[1])
+            idxs = (self._ptr + np.arange(n)) % self.capacity
+            arr = self._arrays
+            arr['states'][idxs] = states
+            arr['actions'][idxs] = actions
+            arr['rewards'][idxs] = rewards
+            arr['next_states'][idxs] = next_states
+            arr['dones'][idxs] = dones
+            self._ptr = (self._ptr + n) % self.capacity
+            self._size = min(self._size + n, self.capacity)
 
+    def sample(self, batch_size: int):
+        """Return a random batch as five NumPy arrays."""
+        with self._lock:
             size = self._size
             if size < batch_size:
                 raise ValueError(
@@ -193,7 +180,6 @@ class SACAgent:
         self.alpha = alpha
         self.replay_buffer = ReplayBuffer(buffer_size)
 
-        # Resolve device: honour explicit argument, then check CUDA availability.
         if device is not None:
             self.device = torch.device(device)
         elif torch.cuda.is_available():
@@ -215,11 +201,6 @@ class SACAgent:
         )
 
         self.target_entropy  = -action_dim
-        # Initialise log_alpha at log(alpha) rather than 0.  Starting at 0 means alpha=1.0
-        # on the first optimize() call — and since the shaped per-step reward is O(0.1-1),
-        # an entropy coefficient of 1.0 lets the entropy term dominate the Q term for the
-        # first few thousand updates, keeping the policy near-random.  Auto-tuning still
-        # moves alpha from here; this only fixes where it starts.
         self.log_alpha       = torch.full(
             (1,), float(np.log(alpha)), requires_grad=True, device=self.device
         )
@@ -234,7 +215,6 @@ class SACAgent:
         return state_vec.reshape(-1)
 
     def select_action(self, state, evaluate=False):
-        # torch.from_numpy: zero-copy from numpy; unsqueeze for batch dim
         state_np = self._state_to_vector(state)
         state_t  = torch.from_numpy(state_np).unsqueeze(0).to(self.device, non_blocking=True)
         if evaluate:
@@ -244,10 +224,19 @@ class SACAgent:
             action, _ = self.policy.sample(state_t)
         return action.detach().cpu().numpy()[0].astype(np.float32)
 
+    @torch.no_grad()
+    def select_actions(self, states, evaluate=False):
+        """Return actions for a batch of observations."""
+        states_t = torch.as_tensor(states, dtype=torch.float32, device=self.device)
+        if evaluate:
+            actions = torch.tanh(self.policy(states_t)[0])
+        else:
+            actions = self.policy.sample(states_t)[0]
+        return actions.cpu().numpy()
+
     def optimize(self, batch_size=256):
         s_np, a_np, r_np, ns_np, d_np = self.replay_buffer.sample(batch_size)
 
-        # torch.from_numpy: zero-copy on CPU; .to() does async H2D copy on CUDA.
         states      = torch.from_numpy(s_np).to(self.device,  non_blocking=True)
         actions     = torch.from_numpy(a_np).to(self.device,  non_blocking=True)
         rewards     = torch.from_numpy(r_np).unsqueeze(1).to(self.device, non_blocking=True)
@@ -266,7 +255,6 @@ class SACAgent:
         q2 = self.critic2(states, actions)
         critic_loss = F.mse_loss(q1, target_q) + F.mse_loss(q2, target_q)
 
-        # set_to_none=True: skips the zero-fill allocation, freeing memory sooner
         self.critic_optimizer.zero_grad(set_to_none=True)
         critic_loss.backward()
         nn.utils.clip_grad_norm_(
@@ -292,23 +280,23 @@ class SACAgent:
         self.alpha_optimizer.zero_grad(set_to_none=True)
         alpha_loss.backward()
         self.alpha_optimizer.step()
-        self.alpha = float(self.log_alpha.exp().detach().item())
-
         self._soft_update_targets()
 
-        return {
-            'critic_loss': critic_loss.item(),
-            'policy_loss': policy_loss.item(),
-            'alpha_loss':  alpha_loss.item(),
-            'alpha':       self.alpha,
-        }
+        # One transfer instead of four avoids extra GPU syncs.
+        values = torch.stack([
+            critic_loss.detach(), policy_loss.detach(), alpha_loss.detach(),
+            self.log_alpha.detach().exp()[0],
+        ]).tolist()
+        self.alpha = values[3]
+        return dict(zip(('critic_loss', 'policy_loss', 'alpha_loss', 'alpha'), values))
 
     def _soft_update_targets(self):
-        """Soft-update target networks using in-place lerp_ (faster than explicit formula)."""
-        for p, tp in zip(self.critic1.parameters(), self.critic1_target.parameters()):
-            tp.data.lerp_(p.data, self.tau)
-        for p, tp in zip(self.critic2.parameters(), self.critic2_target.parameters()):
-            tp.data.lerp_(p.data, self.tau)
+        """Soft-update target networks."""
+        with torch.no_grad():
+            for net, target in (
+                (self.critic1, self.critic1_target), (self.critic2, self.critic2_target),
+            ):
+                torch._foreach_lerp_(list(target.parameters()), list(net.parameters()), self.tau)
 
     def save_model(self, model_path):
         """Save model checkpoints and optimizer states."""

@@ -17,7 +17,7 @@ setup(
     maintainer_email='losardosalvatorejr@gmail.com',
     description='Gymnasium environment and from-scratch SAC agent for distance-based '
                 'manipulator control in ROS2 / Gazebo.',
-    license='Apache 2.0',
+    license='MIT',
     extras_require={
         'test': [
             'pytest',
@@ -26,6 +26,7 @@ setup(
     entry_points={
         'console_scripts': [
             'train_agent = distance_based_rl.agent.train:main',
+            'train_kinematic = distance_based_rl.agent.train_kinematic:main',
             'eval_agent = distance_based_rl.agent.eval:main',
         ],
     },

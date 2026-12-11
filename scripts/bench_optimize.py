@@ -1,16 +1,4 @@
-"""
-Measure the wall-clock cost of a single SACAgent.optimize() call.
-
-Why this exists: gradient_steps was sized (agent/config.py) on the assumption that each
-optimize() costs ~8 ms and therefore that 6 of them hide inside the environment's
-~50 ms per-step wait. Once the simulator was unthrottled and the settle window shortened,
-the environment stopped being the bottleneck and throughput collapsed — which only makes
-sense if optimize() is far more expensive than 8 ms. This measures it directly so
-gradient_steps can be chosen from data rather than from that stale assumption.
-
-Run inside the container:
-    python3 scripts/bench_optimize.py [--device cuda|cpu] [--iters 200]
-"""
+"""Measure the wall-clock cost of a single SACAgent.optimize() call."""
 
 import argparse
 import time
@@ -19,9 +7,7 @@ import numpy as np
 import torch
 
 from distance_based_rl.agent.sac_agent import SACAgent
-
-STATE_DIM = 28   # State.vector_dim(): 3+3+7+7+7+1
-ACTION_DIM = 7
+from distance_based_rl.environment.core import NUM_JOINTS as ACTION_DIM, OBS_DIM as STATE_DIM
 
 
 def main() -> None:

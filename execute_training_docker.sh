@@ -10,7 +10,7 @@ WAIT_TIMEOUT_SEC=40
 
 # Training defaults
 NUM_EPISODES=1000
-MAX_STEPS=500
+MAX_STEPS=100
 BATCH_SIZE=256
 LEARNING_RATE="3e-4"
 BUFFER_SIZE=50000
@@ -134,12 +134,8 @@ if [[ -n "$DOMAIN_ID" ]]; then
         echo -e "${RED}Invalid --domain-id:${NC} $DOMAIN_ID (expected 0-101)"
         exit 1
     fi
-    # Exported before anything ROS starts, so the bridge, the simulation and the
-    # trainer all join the same isolated DDS domain.
     export ROS_DOMAIN_ID="$DOMAIN_ID"
-    # Gazebo transport has its own discovery, independent of DDS: without a distinct
-    # partition two concurrent simulations would share gz topics (both publish
-    # /world/default/model/fr3/joint_state) and the bridges would cross-feed.
+    # Keeps concurrent simulations from sharing Gazebo topics.
     export GZ_PARTITION="rl${DOMAIN_ID}"
     export IGN_PARTITION="rl${DOMAIN_ID}"   # Fortress still reads the IGN_ name
     echo -e "${CYAN}ROS_DOMAIN_ID:${NC} $ROS_DOMAIN_ID  ${CYAN}GZ_PARTITION:${NC} $GZ_PARTITION"
@@ -150,12 +146,6 @@ echo -e "${CYAN}=== Franka ROS2 RL Training Setup ===${NC}"
 topic_exists() {
     local topic="$1"
     ros2 topic list 2>/dev/null | grep -Fx "$topic" >/dev/null
-}
-
-find_robot_state_topic() {
-    ros2 topic list 2>/dev/null | \
-        grep -E '^(/[^ ]+)?/franka_robot_state_broadcaster/robot_state$' | \
-        head -n 1
 }
 
 wait_for_topic() {
@@ -181,31 +171,6 @@ wait_for_topic() {
     return 1
 }
 
-wait_for_robot_state_topic() {
-    local timeout="$1"
-    local elapsed=0
-
-    while (( elapsed < timeout )); do
-        local discovered_topic
-        discovered_topic="$(find_robot_state_topic || true)"
-
-        if [[ -n "$discovered_topic" ]]; then
-            ROBOT_STATE_TOPIC="$discovered_topic"
-            echo -e "${GREEN}Robot state topic available:${NC} $ROBOT_STATE_TOPIC"
-            return 0
-        fi
-
-        if (( elapsed % 5 == 0 )); then
-            echo -e "${CYAN}Waiting for robot state topic matching:${NC} */franka_robot_state_broadcaster/robot_state (${elapsed}s/${timeout}s)"
-        fi
-
-        sleep 1
-        elapsed=$((elapsed + 1))
-    done
-
-    return 1
-}
-
 require_ros_executable() {
     local pkg="$1"
     local exe="$2"
@@ -217,23 +182,15 @@ require_ros_executable() {
     fi
 }
 
-# This script's own process group, so cleanup() can refuse to signal it.
 SELF_PGID="$(ps -o pgid= -p $$ | tr -d ' ')"
 
-# Start a command in its own process group and report that group's id, so the whole
-# process tree it spawns can be signalled as a unit later.  setsid execs the command
-# directly when the shell is non-interactive (no job control), so the pid it reports
-# is the group leader; resolving the pgid from /proc rather than assuming pgid == pid
-# keeps this correct either way.
+# Run a command in its own process group so cleanup can signal the whole tree.
 start_in_own_group() {
     setsid "$@" &
     local pid=$!
     local pgid=""
     local i
-    # Wait for the child to actually land in its OWN group.  Reading the pgid too early
-    # returns this shell's group — setsid() has not run yet — and cleanup would then
-    # skip it via the self-guard, silently leaking the whole tree.  Retry until the pgid
-    # differs from ours; fall back to the pid, which is what setsid makes it anyway.
+    # The pgid is only valid once setsid has run in the child.
     for i in 1 2 3 4 5 6 7 8 9 10; do
         pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"
         [[ -n "$pgid" && "$pgid" != "$SELF_PGID" ]] && break
@@ -255,29 +212,10 @@ cleanup() {
 
     echo -e "\n${YELLOW}Stopping training stack...${NC}"
 
-    # Kill only the processes THIS invocation started, by process GROUP — never a
-    # global pkill on the process name.  Several of these scripts may run concurrently
-    # on different ROS_DOMAIN_IDs (see scripts/run_experiments.sh), and a name-matching
-    # pkill would tear down the other runs' simulations too.
-    #
-    # Signalling the group (rather than the PID, or the PID's direct children) is what
-    # makes this complete: `ros2 launch` starts Gazebo as a `sh -c ruby /usr/bin/ign
-    # gazebo` wrapper, so the simulator is a *grandchild*.  Killing LAUNCH_PID alone
-    # left those reparented to init, and every run leaked an idle Gazebo that kept
-    # burning cores for the rest of the sweep.  Both processes are started under
-    # `setsid`, so each owns a process group containing its whole tree.
-    # SIGTERM, not SIGINT.  A non-interactive shell starts background jobs with
-    # SIGINT and SIGQUIT set to SIG_IGN, and that disposition survives exec — so every
-    # process in these trees is literally incapable of dying from the SIGINT that the
-    # old cleanup (and the launch file's shutdown handler) sent it.  Verified:
-    # /proc/<pid>/status reports SigIgn: 0000000000000006 for the simulator.
-    # SIGTERM is not masked, and `ros2 launch` handles it as a graceful shutdown.
+    # Signal only our own process groups, with SIGTERM: background jobs ignore SIGINT.
     local pgid remaining
     for pgid in "${LAUNCH_PGID:-}" "${BRIDGE_PGID:-}"; do
         [[ -z "$pgid" ]] && continue
-        # Never signal our own group: that would kill this script (and, under
-        # run_experiments.sh, its siblings) instead of the run's stack.  Say so out
-        # loud — a silent skip here is exactly how a leaked stack goes unnoticed.
         if [[ "$pgid" == "$SELF_PGID" ]]; then
             echo -e "${RED}Warning:${NC} refusing to signal own process group (${pgid}); a run stack may be leaking." >&2
             continue
@@ -288,14 +226,11 @@ cleanup() {
 
     sleep 3
 
-    # Escalate: anything still standing gets SIGKILL, which nothing can mask.
     for pgid in "${LAUNCH_PGID:-}" "${BRIDGE_PGID:-}"; do
         [[ -z "$pgid" ]] && continue
         [[ "$pgid" == "$SELF_PGID" ]] && continue
         kill -SIGKILL -- "-$pgid" 2>/dev/null || true
         sleep 0.5
-        # Report anything that somehow outlived SIGKILL, so a wedged run is visible
-        # in the console log instead of silently eating cores.
         remaining="$(pgrep -g "$pgid" 2>/dev/null | tr '\n' ' ' || true)"
         [[ -n "${remaining// /}" ]] && \
             echo -e "${RED}Warning:${NC} PIDs still alive in group ${pgid}: ${remaining}"
@@ -348,10 +283,8 @@ sleep 2
 # 3) Start simulation
 echo -e "${CYAN}3. Starting simulation (Gazebo + optional RViz)...${NC}"
 
-# Training runs an unthrottled world (real_time_factor 0) instead of Gazebo's stock
-# empty.sdf, which is pinned to real time.  The environment is bound by waiting for
-# simulated motion, not by compute, so the sim clock is the main lever on run duration.
-# Set FRANKA_GZ_WORLD=empty.sdf to fall back to the stock real-time world.
+# Override with FRANKA_GZ_WORLD=empty.sdf to run in real time.
+GZ_WORLD=empty.sdf to fall back to the stock real-time world.
 #
 # The world ships in this repository (config/worlds/), not in the vcs-fetched
 # franka_gazebo_bringup: anything dropped into src/franka_ros2/ is gitignored as
@@ -382,33 +315,22 @@ LAUNCH_PID="$STARTED_PID"
 LAUNCH_PGID="$STARTED_PGID"
 
 echo -e "${CYAN}Waiting for ROS topics required by training...${NC}"
-if ! wait_for_robot_state_topic "$WAIT_TIMEOUT_SEC"; then
-    echo -e "${YELLOW}Warning:${NC} no matching robot state topic found for */franka_robot_state_broadcaster/robot_state."
-    echo -e "${YELLOW}Training will still start; environment may use default state until messages arrive.${NC}"
+if ! wait_for_topic /joint_states "$WAIT_TIMEOUT_SEC"; then
+    echo -e "${YELLOW}Warning:${NC} /joint_states not available; training will wait for it."
 fi
 
-# The command topic may be missing if controller spawner reports configuration errors.
-# Do not block training forever; warn and continue so train_agent can still start.
 if ! wait_for_topic "/${CONTROLLER}/commands" "$WAIT_TIMEOUT_SEC"; then
     echo -e "${YELLOW}Warning:${NC} /${CONTROLLER}/commands not available."
     echo -e "${YELLOW}Training will start anyway; check controller_manager status if actions have no effect.${NC}"
 fi
 
 # 4) Build training command with defaults + optional args
-ROBOT_STATE_TOPIC="${ROBOT_STATE_TOPIC:-/franka_robot_state_broadcaster/robot_state}"
-echo -e "${CYAN}Using robot state topic:${NC} $ROBOT_STATE_TOPIC"
-
 TRAIN_ENV=(
     env
     PYTHONUNBUFFERED=1
-    FRANKA_ROBOT_STATE_TOPIC="$ROBOT_STATE_TOPIC"
     FRANKA_STATE_WAIT_TIMEOUT_SEC="$STATE_WAIT_TIMEOUT_SEC"
     FRANKA_STATE_WAIT_POLL_SEC="$STATE_WAIT_POLL_SEC"
     MAX_STEPS_PER_EPISODE="$MAX_STEPS"
-    # Keep the numeric libraries single-threaded.  torch.set_num_threads() in train.py
-    # covers torch's own pools, but OpenMP/MKL read these before torch is imported and
-    # would otherwise spawn one thread per core inside every concurrent run.  The
-    # simulators are the bottleneck; they need those cores more than a 256-wide MLP does.
     OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
     MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
     TORCH_NUM_THREADS="${TORCH_NUM_THREADS:-1}"
@@ -419,7 +341,6 @@ if [[ "$CUDA_MODE" == "off" ]]; then
 fi
 
 if [[ "$AGENT" == "sb3" ]]; then
-    # Stable-Baselines3 cross-check: same env, same hyperparameters, same step budget.
     TRAIN_CMD=(
         "${TRAIN_ENV[@]}" python3 "$WORKDIR/scripts/sb3_baseline.py"
         --total-steps "$BASELINE_STEPS"

@@ -13,7 +13,7 @@ KEEP_CONTAINER="true"
 
 # Training defaults
 NUM_EPISODES=1000
-MAX_STEPS=500
+MAX_STEPS=100
 BATCH_SIZE=256
 LEARNING_RATE="3e-4"
 BUFFER_SIZE=50000
@@ -121,12 +121,6 @@ topic_exists() {
     docker exec -i "$CONTAINER_NAME" "$WRAPPER" ros2 topic list 2>/dev/null | grep -Fx "$topic" >/dev/null
 }
 
-find_robot_state_topic() {
-    docker exec -i "$CONTAINER_NAME" "$WRAPPER" ros2 topic list 2>/dev/null | \
-        grep -E '^(/[^ ]+)?/franka_robot_state_broadcaster/robot_state$' | \
-        head -n 1
-}
-
 wait_for_topic() {
     local topic="$1"
     local timeout="$2"
@@ -147,31 +141,6 @@ wait_for_topic() {
     done
 
     echo -e "${RED}Timeout waiting for topic:${NC} $topic"
-    return 1
-}
-
-wait_for_robot_state_topic() {
-    local timeout="$1"
-    local elapsed=0
-
-    while (( elapsed < timeout )); do
-        local discovered_topic
-        discovered_topic="$(find_robot_state_topic || true)"
-
-        if [[ -n "$discovered_topic" ]]; then
-            ROBOT_STATE_TOPIC="$discovered_topic"
-            echo -e "${GREEN}Robot state topic available:${NC} $ROBOT_STATE_TOPIC"
-            return 0
-        fi
-
-        if (( elapsed % 5 == 0 )); then
-            echo -e "${CYAN}Waiting for robot state topic matching:${NC} */franka_robot_state_broadcaster/robot_state (${elapsed}s/${timeout}s)"
-        fi
-
-        sleep 1
-        elapsed=$((elapsed + 1))
-    done
-
     return 1
 }
 
@@ -243,9 +212,8 @@ docker exec -i "$CONTAINER_NAME" "$WRAPPER" ros2 launch franka_gazebo_bringup ga
 LAUNCH_PID=$!
 
 echo -e "${CYAN}Waiting for ROS topics required by training...${NC}"
-if ! wait_for_robot_state_topic "$WAIT_TIMEOUT_SEC"; then
-    echo -e "${YELLOW}Warning:${NC} no matching robot state topic found for */franka_robot_state_broadcaster/robot_state."
-    echo -e "${YELLOW}Training will still start; environment may use default state until messages arrive.${NC}"
+if ! wait_for_topic /joint_states "$WAIT_TIMEOUT_SEC"; then
+    echo -e "${YELLOW}Warning:${NC} /joint_states not available; training will wait for it."
 fi
 
 if ! wait_for_topic "/${CONTROLLER}/commands" "$WAIT_TIMEOUT_SEC"; then
@@ -254,12 +222,8 @@ if ! wait_for_topic "/${CONTROLLER}/commands" "$WAIT_TIMEOUT_SEC"; then
 fi
 
 # 4) Build training command with defaults + optional args
-ROBOT_STATE_TOPIC="${ROBOT_STATE_TOPIC:-/franka_robot_state_broadcaster/robot_state}"
-echo -e "${CYAN}Using robot state topic:${NC} $ROBOT_STATE_TOPIC"
-
 DOCKER_ENV_ARGS=(
     -e PYTHONUNBUFFERED=1
-    -e FRANKA_ROBOT_STATE_TOPIC="$ROBOT_STATE_TOPIC"
     -e FRANKA_STATE_WAIT_TIMEOUT_SEC="$STATE_WAIT_TIMEOUT_SEC"
     -e FRANKA_STATE_WAIT_POLL_SEC="$STATE_WAIT_POLL_SEC"
     -e MAX_STEPS_PER_EPISODE="$MAX_STEPS"

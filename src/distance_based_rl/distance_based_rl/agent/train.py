@@ -1,4 +1,4 @@
-"""Train the SAC agent with the ROS2 environment."""
+"""Train SAC in the ROS 2 environment."""
 
 import argparse
 import os
@@ -8,18 +8,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from typing import Optional
 
-# PyTorch's autograd engine probes for CUDA devices during every backward pass,
-# even when all tensors live on CPU.  When the host NVIDIA driver version doesn't
-# match the CUDA runtime bundled in the PyTorch wheel this produces a noisy
-# UserWarning that is harmless for CPU-only training.  Filter it here, before any
-# torch import, so it never reaches the user's terminal.
 warnings.filterwarnings(
     'ignore',
     category=UserWarning,
     message='CUDA initialization',
 )
 
-# Optional progress-bar support
 try:
     from tqdm import tqdm
     TQDM_AVAILABLE = True
@@ -27,7 +21,6 @@ except ImportError:
     TQDM_AVAILABLE = False
     print("Note: install tqdm for richer progress bars  →  pip install tqdm")
 
-# Optional tensorboard support
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_AVAILABLE = True
@@ -40,10 +33,6 @@ from distance_based_rl.agent.sac_agent import SACAgent
 from distance_based_rl.environment.arm_env import ManipulatorEnv, StateActionReward
 from distance_based_rl.environment.env_config import EnvConfig, _env_int
 
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 def _log(msg: str) -> None:
     """Print *msg* without breaking active tqdm bars."""
@@ -67,32 +56,18 @@ def setup_logging(output_dir: str):
 
 
 def _run_gradient_updates(agent: SACAgent, batch_size: int, gradient_steps: int) -> dict:
-    """
-    Run *gradient_steps* SAC optimize calls in a background thread.
-
-    Returns averaged loss metrics over all gradient steps.
-    The CUDA synchronize at the end ensures all GPU kernels dispatched by
-    optimizer.step() are fully written to device memory before the future
-    resolves.  Without this, the main thread could read partially-updated
-    parameters via select_action() immediately after result() returns.
-    """
+    """Run SAC updates and return mean losses, synced so the main thread sees new weights."""
     totals: dict = {}
     for _ in range(gradient_steps):
         metrics = agent.optimize(batch_size=batch_size)
         for k, v in metrics.items():
             totals[k] = totals.get(k, 0.0) + v
-    # Flush all asynchronous CUDA work from this thread's stream so the main
-    # thread sees fully-updated parameters when pending_opt.result() unblocks.
     if agent.device.type == 'cuda':
         import torch as _torch
         _torch.cuda.synchronize(device=agent.device)
     n = max(gradient_steps, 1)
     return {k: v / n for k, v in totals.items()}
 
-
-# ---------------------------------------------------------------------------
-# Training
-# ---------------------------------------------------------------------------
 
 def train(config=None, resume_from=None):
     """Train the SAC agent with ROS2 environment."""
@@ -105,35 +80,23 @@ def train(config=None, resume_from=None):
     print(config)
     print()
 
-    # Persist configuration
     os.makedirs(config.output_dir, exist_ok=True)
     config_path = os.path.join(config.output_dir, 'config.json')
     config.save(config_path)
 
-    # Tensorboard
     writer = setup_logging(config.output_dir) if config.use_tensorboard else None
 
-    # Resolve compute device
     import torch
     _cuda_env = os.environ.get('CUDA_VISIBLE_DEVICES', None)
     _cuda_disabled = _cuda_env is not None and _cuda_env.strip() == ''
     device = 'cpu' if (_cuda_disabled or not torch.cuda.is_available()) else 'cuda'
 
     if device == 'cuda':
-        # Allow cuDNN to auto-select the fastest kernels for fixed-size inputs.
         torch.backends.cudnn.benchmark = True
 
-    # Torch defaults to one CPU thread per physical core (6 on this machine), but the
-    # networks here are two 256-wide layers running on the GPU — there is no CPU work
-    # worth parallelising.  Under scripts/run_experiments.sh several trainings run
-    # concurrently, each alongside its own Gazebo, so the default would put ~18 torch
-    # threads on 6 physical cores and steal time from the simulators, which ARE the
-    # bottleneck.  One thread per trainer leaves the cores to physics.
-    # Override with TORCH_NUM_THREADS if a CPU-only run ever needs more.
+    # Leaves the CPU to Gazebo.
     torch.set_num_threads(max(1, _env_int('TORCH_NUM_THREADS', 1)))
 
-    # Seed every source of randomness in the process. The env's own generator is seeded
-    # through the constructor below.
     if config.seed is not None:
         import numpy as _np
         torch.manual_seed(config.seed)
@@ -141,7 +104,6 @@ def train(config=None, resume_from=None):
         if device == 'cuda':
             torch.cuda.manual_seed_all(config.seed)
 
-    # Build environment and agent
     print("Initializing environment and agent...")
     env_config = EnvConfig(max_episode_steps=config.max_steps_per_episode)
     env_config.save(os.path.join(config.output_dir, 'env_config.json'))
@@ -169,19 +131,15 @@ def train(config=None, resume_from=None):
     print("Starting training ...")
     print("-" * 60)
 
-    # Running statistics
     episode_rewards: list[float] = []
     recent_rewards: deque[float] = deque(maxlen=10)
     recent_successes: deque[bool] = deque(maxlen=10)
     recent_distances: deque[float] = deque(maxlen=10)
-    # One rolling window per reporting tolerance, so success is quoted at 10/5/2 cm
-    # rather than only at the (generous) threshold that ends an episode.
     recent_success_at: dict[str, deque] = {}
     best_reward = float('-inf')
     best_model_path = os.path.join(config.output_dir, 'best_model.pt')
-    global_step = 0  # counts env steps across all episodes (drives warm-up)
+    global_step = 0
 
-    # ── outer bar: one tick per episode ─────────────────────────────────────
     ep_bar = (
         tqdm(
             range(config.num_episodes),
@@ -194,21 +152,17 @@ def train(config=None, resume_from=None):
         else range(config.num_episodes)
     )
 
-    # Single background worker that runs gradient updates concurrently with env.step().
-    # env.step() sleeps for ~50 ms (ROS2 controller settling time), which releases the
-    # Python GIL and lets the worker thread run PyTorch / CUDA kernels freely.
+    # Gradient updates overlap the wait inside env.step().
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='sac_opt')
     pending_opt: Optional[Future] = None
 
     try:
         for episode in ep_bar:
-            # Drain any update that was still running at the end of the previous episode
             if pending_opt is not None:
                 pending_opt.result()
                 pending_opt = None
 
-            # Seed only the first reset: reseeding every episode would replay the same
-            # target over and over instead of a reproducible *sequence* of targets.
+            # Reseeding every episode would repeat the same target.
             state, info = env.reset(seed=config.seed if episode == 0 else None)
             state_obj = info.get('state')
             done = False
@@ -221,7 +175,6 @@ def train(config=None, resume_from=None):
             success_at: dict = {}
             last_metrics: dict = {}
 
-            # ── inner bar: one tick per environment step ─────────────────────
             step_bar = (
                 tqdm(
                     total=config.max_steps_per_episode,
@@ -238,20 +191,12 @@ def train(config=None, resume_from=None):
                 else None
             )
 
-            # ── episode rollout ──────────────────────────────────────────────
             while not done and steps < config.max_steps_per_episode:
-                # 1. Select action. During warm-up use uniform random actions to seed the
-                #    replay buffer; afterwards read the policy network (stable: pending_opt
-                #    drained after env.step).
                 if global_step < config.warmup_steps:
                     action = env.action_space.sample()
                 else:
                     action = agent.select_action(state_obj if state_obj is not None else state)
 
-                # 3. Submit gradient updates to a background thread so they run
-                #    concurrently with env.step()'s ~50 ms ROS2/sleep overhead.
-                #    The GIL is released during sleep() and CUDA kernels, so the
-                #    worker thread gets real CPU+GPU time while the main thread waits.
                 if len(agent.replay_buffer) >= config.batch_size:
                     pending_opt = executor.submit(
                         _run_gradient_updates,
@@ -263,24 +208,20 @@ def train(config=None, resume_from=None):
                 else:
                     pending_opt = None
 
-                # 4. Env step — gradient updates overlap this blocking call.  [ROS]
                 next_state, reward, terminated, truncated, step_info = env.step(action)
                 next_state_obj = step_info.get('state')
                 done = terminated or truncated
                 if step_info.get('distance') is not None:
                     final_distance = float(step_info['distance'])
                     success_at = step_info.get('success_at', {})
-                if terminated:
-                    episode_success = True
-                    if steps_to_goal is None:
-                        steps_to_goal = steps + 1
+                episode_success = bool(step_info.get('success'))
+                if episode_success and steps_to_goal is None:
+                    steps_to_goal = steps + 1
                 if pending_opt is not None:
                     last_metrics = pending_opt.result()
                     pending_opt = None
 
-                # 5. Store transition (push() is lock-protected inside ReplayBuffer).
-                # Use `terminated` (not `done`) so truncated episodes still bootstrap:
-                # done=True cuts the Bellman backup; timeout is not a true terminal state.
+                # Time limits are not terminal, so only `terminated` stops bootstrapping.
                 if state_obj is not None and next_state_obj is not None:
                     transition = StateActionReward(
                         state=state_obj,
@@ -299,7 +240,6 @@ def train(config=None, resume_from=None):
                 steps += 1
                 global_step += 1
 
-                # Refresh inner bar
                 if step_bar is not None:
                     step_bar.update(1)
                     step_bar.set_postfix(
@@ -311,7 +251,6 @@ def train(config=None, resume_from=None):
             if step_bar is not None:
                 step_bar.close()
 
-            # ── episode bookkeeping ──────────────────────────────────────────
             episode_rewards.append(total_reward)
             recent_rewards.append(total_reward)
             recent_successes.append(episode_success)
@@ -326,11 +265,10 @@ def train(config=None, resume_from=None):
                 sum(recent_distances) / len(recent_distances) if recent_distances else float('nan')
             )
 
-            if total_reward > best_reward:
-                best_reward = total_reward
+            if len(recent_rewards) >= min(10, config.num_episodes) and avg10 > best_reward:
+                best_reward = avg10
                 agent.save_model(best_model_path)
 
-            # Update outer bar postfix
             if TQDM_AVAILABLE:
                 ep_bar.set_postfix(
                     reward=f"{total_reward:+.2f}",
@@ -342,8 +280,6 @@ def train(config=None, resume_from=None):
                     refresh=True,
                 )
 
-            # Per-episode log line — always printed so the user has a scrolling
-            # record even when tqdm bars are active (tqdm.write routes above bars).
             ep_width = len(str(config.num_episodes))
             _log(
                 f"[ep {episode + 1:>{ep_width}}/{config.num_episodes}]"
@@ -357,7 +293,6 @@ def train(config=None, resume_from=None):
                 f"  upd={updates:>4}"
             )
 
-            # Tensorboard
             if writer is not None:
                 writer.add_scalar('rewards/episode',        total_reward,                    episode)
                 writer.add_scalar('rewards/avg10',          avg10,                           episode)
@@ -384,7 +319,6 @@ def train(config=None, resume_from=None):
                     writer.add_scalar('losses/alpha',  last_metrics.get('alpha_loss',  0.0), episode)
                     writer.add_scalar('train/alpha',   last_metrics.get('alpha',       0.0), episode)
 
-            # Checkpoint
             if (episode + 1) % config.checkpoint_interval == 0:
                 ckpt_path = os.path.join(
                     config.output_dir,
@@ -397,7 +331,6 @@ def train(config=None, resume_from=None):
         _log("\n⚠  Training interrupted by user")
 
     finally:
-        # Drain any pending gradient update before saving the model
         if pending_opt is not None:
             try:
                 pending_opt.result()
@@ -418,20 +351,16 @@ def train(config=None, resume_from=None):
     print("=" * 60)
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-
 def main():
     """Parse arguments and run training."""
     parser = argparse.ArgumentParser(
         description='Train SAC agent with distance-based reward in ROS2 environment'
     )
     parser.add_argument('--num-episodes',        type=int,   default=1000,    help='Number of training episodes (default: 1000)')
-    parser.add_argument('--max-steps',           type=int,   default=500,     help='Maximum steps per episode (default: 500)')
+    parser.add_argument('--max-steps',           type=int,   default=100,     help='Maximum steps per episode (default: 100)')
     parser.add_argument('--batch-size',          type=int,   default=256,     help='Batch size for optimization (default: 256)')
     parser.add_argument('--learning-rate',       type=float, default=3e-4,    help='Learning rate for optimizer (default: 3e-4)')
-    parser.add_argument('--buffer-size',         type=int,   default=10000,   help='Replay buffer capacity (default: 10000)')
+    parser.add_argument('--buffer-size',         type=int,   default=50000,   help='Replay buffer capacity (default: 50000)')
     parser.add_argument('--hidden-dim',          type=int,   default=256,
                         help='Hidden layer dimension for policy network (default: 256)')
     parser.add_argument('--output-dir',          type=str,   default='output/',
@@ -439,10 +368,7 @@ def main():
     parser.add_argument('--checkpoint-interval', type=int,   default=50,
                         help='Save checkpoint every N episodes (default: 50)')
     parser.add_argument('--gradient-steps',      type=int,   default=1,
-                        help='Gradient updates per environment step. Raising this costs far more '
-                             'wall clock than the GPU work implies (the updates hold the GIL and '
-                             'starve the ROS executor): 6 measured 5x slower end to end than 1. '
-                             'See agent/config.py and scripts/bench_optimize.py (default: 1)')
+                        help='Gradient updates per environment step (default: 1)')
     parser.add_argument('--warmup-steps',        type=int,   default=1000,
                         help='Initial env steps using random actions before the policy (default: 1000)')
     parser.add_argument('--seed',                type=int,   default=None,
@@ -453,7 +379,6 @@ def main():
 
     args = parser.parse_args()
 
-    # Load or create configuration
     if args.config:
         print(f"Loading configuration from {args.config}...")
         config = TrainingConfig.load(args.config)

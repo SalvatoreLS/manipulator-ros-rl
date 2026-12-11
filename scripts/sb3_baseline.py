@@ -20,8 +20,6 @@ import os
 
 import gymnasium as gym
 
-# Importing the package registers "ManipulatorReach-v0".
-import distance_based_rl.environment  # noqa: F401
 from distance_based_rl.environment import ENV_ID
 from distance_based_rl.environment.env_config import EnvConfig
 
@@ -30,18 +28,17 @@ def main():
     """Parse arguments and train an SB3 SAC agent on the manipulator env."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--total-steps',   type=int,   default=50_000, help='Total environment steps (default: 50000)')
-    parser.add_argument('--max-steps',     type=int,   default=500,    help='Max steps per episode (default: 500)')
+    parser.add_argument('--max-steps',     type=int,   default=100,    help='Max steps per episode (default: 100)')
     parser.add_argument('--batch-size',    type=int,   default=256,    help='Batch size (default: 256)')
     parser.add_argument('--learning-rate', type=float, default=3e-4,   help='Learning rate (default: 3e-4)')
     parser.add_argument('--buffer-size',   type=int,   default=50_000, help='Replay buffer capacity (default: 50000)')
     parser.add_argument('--hidden-dim',    type=int,   default=256,    help='Hidden width of both nets (default: 256)')
     parser.add_argument('--warmup-steps',  type=int,   default=1000,   help='Random-action warm-up steps (default: 1000)')
-    parser.add_argument('--gradient-steps', type=int,  default=6,      help='Gradient updates per env step (default: 6)')
+    parser.add_argument('--gradient-steps', type=int,  default=1,      help='Gradient updates per env step (default: 1)')
     parser.add_argument('--seed',          type=int,   default=0,      help='Seed (default: 0)')
     parser.add_argument('--output-dir',    type=str,   default='output/runs/sb3', help='Where to write logs and the model')
     args = parser.parse_args()
 
-    # Imported late: pulling in torch/SB3 before argparse makes --help slow.
     from stable_baselines3 import SAC
     from stable_baselines3.common.monitor import Monitor
 
@@ -51,8 +48,6 @@ def main():
     env_config = EnvConfig(max_episode_steps=args.max_steps)
     env_config.save(os.path.join(args.output_dir, 'env_config.json'))
 
-    # disable_env_checker: the checker calls reset()/step() an extra time, which would
-    # command the real arm before training starts.
     env = gym.make(
         ENV_ID,
         config=env_config,
@@ -70,7 +65,7 @@ def main():
         learning_starts=args.warmup_steps,
         gradient_steps=args.gradient_steps,
         train_freq=1,
-        ent_coef='auto',          # matches the automatic temperature tuning in SACAgent
+        ent_coef='auto_0.2',
         policy_kwargs=dict(net_arch=[args.hidden_dim, args.hidden_dim]),
         tensorboard_log=log_dir,
         seed=args.seed,

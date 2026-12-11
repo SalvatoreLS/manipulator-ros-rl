@@ -33,7 +33,6 @@ def evaluate(model_path: str, hidden_dim: int = 256, max_target_wait_sec: float 
     _cuda_disabled = _cuda_env is not None and _cuda_env.strip() == ''
     device = 'cpu' if (_cuda_disabled or not torch.cuda.is_available()) else 'cuda'
 
-    # Inference env: keep the arm where it is, track an externally published target.
     env = ManipulatorEnv(external_target=True, home_on_reset=False)
     agent = SACAgent(
         state_dim=env.observation_space.shape[0],
@@ -51,15 +50,15 @@ def evaluate(model_path: str, hidden_dim: int = 256, max_target_wait_sec: float 
     print("-" * 60)
 
     try:
-        # reset() waits for state; with external_target it does not publish a target.
-        _, info = env.reset()
-        state_obj = info.get('state')
+        env.reset()
 
-        # Wait until a target has actually been published before commanding motion.
         deadline = time.monotonic() + max_target_wait_sec
         while env.node.get_target_position() is None and time.monotonic() < deadline:
             print("  waiting for target on /manipulator_target ...")
             time.sleep(1.0)
+        if env.node.get_target_position() is None:
+            raise TimeoutError('No target published to /manipulator_target')
+        state_obj = env.get_state()
 
         last_logged = 0.0
         while True:
@@ -68,7 +67,6 @@ def evaluate(model_path: str, hidden_dim: int = 256, max_target_wait_sec: float 
             _, reward, terminated, truncated, step_info = env.step(action)
             state_obj = step_info.get('state')
 
-            # Open-ended hold: ignore terminated/truncated and keep tracking the target.
             now = time.monotonic()
             if now - last_logged >= 1.0:
                 dist = step_info.get('distance')

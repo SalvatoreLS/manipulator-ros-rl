@@ -1,29 +1,24 @@
 # Design notes
 
-Four decisions in this environment are not obvious from the code, and each one exists
-because the naive version was wrong in a specific way. They are written up here because
-the reasoning is the interesting part, not the line count.
+## 1. Train on kinematics, validate in Gazebo
 
----
+Every Gazebo step waits about 100 ms for the arm to settle, which capped training at ~9.8
+environment steps/s. Reaching involves no contact, so the outcome of a small joint move is
+almost entirely determined by the arm's geometry. `VecKinematicEnv` therefore replaces the
+simulator with batched FR3 forward kinematics.
 
-## 1. Two sources for the end-effector position
+Both environments share `environment/core.py`: the same joint limits, action mapping,
+target sampling, observation and reward. A policy trained on one runs on the other.
 
-`DataHandler` gets the EE position from two different places, and prefers one:
+The kinematic model has no dynamics, so training randomises what it cannot represent: the
+starting pose, whether the arm keeps its pose between targets, and the fraction of each
+commanded move the arm completes (60–100%). Moves that would bring the elbow, wrist or
+flange below 5 cm are blocked.
 
-- **On hardware**, `franka_robot_state_broadcaster` publishes `FrankaRobotState`, whose
-  `O_T_EE` field is the column-major 4×4 base→EE transform. Translation is at indices
-  12–14. This is the authoritative source.
-- **In Gazebo**, that broadcaster does not exist: it requires the `fr3/robot_state`
-  hardware interface, which the simulated hardware plugin does not provide. But
-  `robot_state_publisher` consumes `/joint_states` and publishes the full TF tree, so the
-  EE pose is available as a TF lookup of `fr3_link8` in `world`.
+The end-effector position always comes from forward kinematics on `/joint_states`, so it
+means the same thing in training, in Gazebo and on hardware.
 
-The node subscribes to both and keeps a `_ee_from_state_cb` flag. Once the hardware
-broadcaster has fired even once, the TF fallback stops writing the EE position, so the two
-sources can never fight. The same training code therefore runs unmodified in simulation
-and on the real arm — the switch is automatic, not a flag.
-
-*Files:* `environment/data_handler.py` — `state_callback`, `_joint_state_callback`.
+*Files:* `environment/core.py`, `environment/kinematic_env.py`.
 
 ---
 
@@ -47,7 +42,7 @@ target and the achievable target identical.
 The cost is a horizon: reaching across the workspace now takes tens of steps rather than
 one. That is the right trade — it is what makes the credit assignment learnable.
 
-*Files:* `environment/data_handler.py` — `publish_command`.
+*Files:* `environment/core.py` — `apply_action`.
 
 ---
 
@@ -59,7 +54,7 @@ mid-motion transient; too long, and every step wastes wall-clock time that domin
 training duration.
 
 `_wait_until_settled()` instead polls the measured joint velocities and returns as soon as
-`max |dq| < 0.05 rad/s`, after a short mandatory dwell that gives the controller time to
+`max |dq| < 0.1 rad/s`, after a short mandatory dwell that gives the controller time to
 start moving at all. A timeout bounds the worst case so a stuck joint cannot hang the run.
 
 This makes the step duration adaptive: small moves return quickly, large ones take as long
@@ -88,51 +83,33 @@ The bounds themselves encode the robot, not the maths:
 |---|---|---|
 | radius | 0.2 – 0.75 m | inside the ~0.855 m FR3 reach, outside the near-base singularity |
 | azimuth | ±150° | joint 1 is limited to ±166°; the rear 60° wedge is excluded |
-| elevation | 22.5° – 70° | above the table (min z ≈ 0.19 m), below the overhead singularity |
+| elevation | 22.5° – 70° | above the table (min z ≈ 0.08 m), below the overhead singularity |
 
-Sampling draws from a `np.random.Generator` owned by the node, seeded from the
-environment. This is what makes a run reproducible from its seed: the global `np.random`
-state is shared with everything else in the process and is not a reliable channel.
+Sampling draws from a private `np.random.Generator`, so a run is reproducible from its seed.
 
-*Files:* `environment/data_handler.py` — `set_random_target`.
+*Files:* `environment/core.py` — `sample_targets`.
 
 ---
 
 ## Reward
 
-Potential-based shaping (Ng et al., 1999):
-
 ```
-r = 10·(d_prev - d)  -  0.1·d  -  0.01  +  5·[reached]
+r = 10·(d_prev - d)  -  1.0·d  +  0.5·[d < 2 cm]
 ```
 
-terminating when `d < 10 cm`. All four weights are `FRANKA_*` environment overrides in
-`environment/env_config.py`.
+The first term rewards closing the distance, the second keeps a pull toward the target when
+progress stalls, and the third pays for every step spent on target. Weights are `FRANKA_*`
+overrides in `environment/env_config.py`.
 
-The dominant term is the *reduction* in distance over the step, not the absolute distance.
-A plain `-distance` reward (what this was originally) encodes only where the arm is, never
-whether the action helped: every action from a given state scores about the same, and the
-learning signal has to come out of the value function alone. Rewarding progress leaves the
-optimal policy unchanged — that is the point of potential-based shaping — while giving a
-dense, per-step signal. Scales are chosen so a full-speed approach (~0.03 m/step) lands
-around +0.3, keeping per-step reward roughly in `[-1, +1]`.
+Episodes run for a fixed 100 steps and never terminate early. Ending the episode at 10 cm,
+as an earlier version did, made the 5 cm and 2 cm success rates meaningless and never taught
+the policy to hold. Deployment requires it to reach the target and stay there.
 
-The residual `-0.1·d` keeps a gradient pointing at the target when progress stalls near
-zero, and the `-0.01` step cost makes dawdling next to the target worse than reaching it.
+The observation is 17-D: end-effector position, target position, the vector between them,
+joint positions and distance. Velocities and efforts are excluded because the kinematic
+model cannot produce them.
 
-The success bonus is **additive** rather than replacing the shaped terms, so the gradient
-still exists on the terminal step — with a flat terminal reward, the last transition would
-carry no information about *where* in the goal region the arm ended up. It is deliberately
-small (5.0, previously 50.0): at 50 the terminal step was a ~150x discontinuity, and the
-critic spent most of its capacity fitting that cliff rather than the shaped landscape.
-
-Termination at 10 cm is a deliberately generous criterion. Because it is generous, success
-is *reported* at 10, 5 and 2 cm (`info["success_at"]`), so the headline number cannot be
-read as tighter than it is.
-
-This is a position-only reward: no orientation term, no collision penalty, no effort or
-action-rate regularisation. That is a limitation, not an oversight — see the limitations
-section of [RESULTS.md](RESULTS.md).
+There is no orientation, collision or effort term.
 
 ---
 
@@ -142,14 +119,11 @@ ROS 2 callbacks and the RL loop run in different threads:
 
 - The node is spun by a `MultiThreadedExecutor` on a daemon thread, so subscriptions keep
   receiving while the main thread blocks in `step()`.
-- Every read and write of the shared state goes through a single `threading.Lock`; the
-  state subscription and the `/joint_states` subscription sit in separate callback groups
-  so neither starves the other.
-- Gradient updates run on a `ThreadPoolExecutor` worker, deliberately overlapping the
-  ~50 ms that `step()` spends waiting on the controller. `sleep()` and CUDA kernels both
-  release the GIL, so this is real parallelism rather than bookkeeping: the otherwise-idle
-  settle window pays for the optimisation. The future is drained before the next
-  `select_action`, so the policy is never read mid-update.
+- Every read and write of the shared state goes through a single `threading.Lock`.
+- In ROS training, gradient updates run on a worker thread while `step()` waits on the
+  controller, and finish before the next `select_action`. One update per step is the
+  default: more of them hold the GIL long enough to starve the ROS executor (6 updates
+  measured 5x slower end to end).
 
 *Files:* `environment/arm_env.py` — `__init__`; `agent/train.py` — `_run_gradient_updates`
 and the rollout loop.
