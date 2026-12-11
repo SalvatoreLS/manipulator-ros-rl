@@ -53,66 +53,128 @@ Nothing has been run on real hardware. See
 
 ## Quickstart
 
-### Train without Docker
+Train a model, then watch it move the arm in Gazebo.
 
-Needs PyTorch, Gymnasium, Stable-Baselines3, TensorBoard and Matplotlib.
+### 1. Train a model
+
+Trained models are not included in this repository. Training runs outside Docker, needs no
+simulator, and takes about 14 minutes on the GPU listed in
+[docs/RESULTS.md](docs/RESULTS.md).
 
 ```bash
+pip install torch gymnasium tensorboard
+export PYTHONPATH="$PWD/src/distance_based_rl:$PYTHONPATH"
+python3 -m distance_based_rl.agent.train_kinematic --seed 1 --output-dir output/kinematic/sac/seed1
+```
+
+The model is saved to `output/kinematic/sac/seed1/best_model.pt`.
+
+### 2. Build the Docker image
+
+Needs Docker and about 5 GB of disk space. The patch adds the controller this project uses
+to Franka's simulation files. Run this once:
+
+```bash
+pip install vcstool
+vcs import src < src/deps.repos
+git -C src/franka_ros2 apply ../../config/franka_ros2.patch
+docker compose build
+```
+
+### 3. Watch it in Gazebo
+
+Use three terminals. Start Terminal 1 in the repository folder.
+
+**Terminal 1: start Gazebo**
+
+```bash
+xhost +local:docker
+docker compose up -d
+docker exec -it franka_ros2_rl bash
+```
+
+Then, inside the container:
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build
+source install/setup.bash
+ros2 launch franka_gazebo_bringup gazebo_franka_arm_example_controller.launch.py \
+    controller:=forward_position_controller rviz:=false gz_args:="-r empty.sdf"
+```
+
+Wait about 30 seconds for the arm to appear. Keep this terminal open.
+
+**Terminal 2: start the model**
+
+```bash
+docker exec -it franka_ros2_rl bash -c "source install/setup.bash && \
+    ros2 run distance_based_rl eval_agent \
+    --load-model output/kinematic/sac/seed1/best_model.pt --target-wait 600"
+```
+
+Wait until it prints `waiting for target on /manipulator_target`, about 15 seconds. The arm
+does not move until you send a target, and a target sent before this message is lost.
+
+**Terminal 3: send a target**
+
+```bash
+docker exec -it franka_ros2_rl bash -c "source install/setup.bash && \
+    ros2 topic pub --once /manipulator_target geometry_msgs/msg/Point '{x: 0.4, y: 0.0, z: 0.5}'"
+```
+
+The arm moves to the target and holds. Terminal 2 prints `reached=True` once it is within
+2 cm. Send another target at any time, for example `{x: 0.2, y: 0.4, z: 0.4}`.
+
+Targets are in metres from the robot's base: `x` is forward, `y` is left and `z` is up. The
+model was trained on targets that are:
+
+- 0.2–0.75 m from the base
+- 22–70° above the floor
+- not directly behind the robot
+
+Targets are not drawn in Gazebo.
+
+**To stop:** press Ctrl+C in Terminals 2 and 1, then run `docker compose down` outside the
+container.
+
+### Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| `Package 'distance_based_rl' not found` | The command is running outside the container, or the workspace is not built. Finish Terminal 1 first, then use the full `docker exec` command. |
+| `colcon build` fails | Old build files may conflict. In the container, run `rm -rf build install log` and build again. |
+| `No target published to /manipulator_target` | Restart Terminal 2 and send a target within 10 minutes. |
+| `Model checkpoint not found` | Train a model first (step 1). |
+| Gazebo is slow | Expected: the container renders without a GPU. |
+
+---
+
+## Other ways to run it
+
+**Full experiment:** three seeds of this agent and of Stable-Baselines3, then the figures.
+
+```bash
+pip install stable-baselines3 matplotlib
 scripts/run_kinematic.sh
 python3 scripts/plot_results.py
 ```
 
-Models are written to `output/kinematic/<agent>/seed<N>/best_model.pt`.
-
-### Check in Gazebo without Docker
-
-Needs ROS 2 Humble, `ros_gz` and the sources in `src/deps.repos`.
+**Measure accuracy in Gazebo without Docker:** needs ROS 2 Humble, `ros_gz` and the sources
+from step 2.
 
 ```bash
 source /opt/ros/humble/setup.bash
 export PYTHONPATH="$PWD/src/distance_based_rl:$PYTHONPATH"
 python3 scripts/validate_gazebo.py --launch-sim \
-    --load-model output/kinematic/sac/seed0/best_model.pt
+    --load-model output/kinematic/sac/seed1/best_model.pt
 ```
 
-### Full stack
-
-This runs inside the container. The image is about 4.4 GB and includes CPU-only PyTorch;
-RViz is left out. GPU training is faster outside Docker.
+**Train in Gazebo:** much slower. Run inside the container, after `colcon build`.
 
 ```bash
-# 1. Fetch the third-party ROS 2 sources
-vcs import src < src/deps.repos
-git -C src/libfranka submodule update --init --recursive
-
-# 2. Build and enter the container
-xhost +local:docker
-docker compose build
-docker compose up -d
-docker exec -it franka_ros2_rl bash
-
-# 3. Build the workspace (inside the container)
-colcon build
-source install/setup.bash
-
-# 4. Train — starts the bridge, Gazebo and the training run
 ./execute_training_docker.sh --num-episodes 150 --max-steps 100 --seed 0
-
-# 5. Watch it learn
-tensorboard --logdir output/logs
 ```
-
-### Deploying a trained policy
-
-```bash
-ros2 run distance_based_rl eval_agent --load-model output/kinematic/sac/seed0/best_model.pt
-# in another shell, publish a target the arm should reach and hold:
-ros2 topic pub --once /manipulator_target geometry_msgs/msg/Point "{x: 0.4, y: 0.0, z: 0.5}"
-```
-
-The deployment path does not home the arm and does not randomise the target: it moves from
-wherever the arm currently is toward the published target, then holds, and tracks a new
-target whenever one is published.
 
 ---
 
@@ -163,10 +225,10 @@ learns to reach the target and hold.
 
 ## Tests
 
+Inside the container, after `colcon build`:
+
 ```bash
 colcon test --packages-select distance_based_rl && colcon test-result --verbose
-# or directly:
-pytest src/distance_based_rl/test -v
 ```
 
 The suite runs without a simulator.

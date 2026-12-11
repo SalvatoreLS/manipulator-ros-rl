@@ -1,0 +1,71 @@
+diff --git a/franka_gazebo_bringup/config/franka_gazebo_controllers.yaml b/franka_gazebo_bringup/config/franka_gazebo_controllers.yaml
+index 6598e6e..997b66c 100644
+--- a/franka_gazebo_bringup/config/franka_gazebo_controllers.yaml
++++ b/franka_gazebo_bringup/config/franka_gazebo_controllers.yaml
+@@ -14,7 +14,7 @@
+ 
+       joint_state_broadcaster:
+         type: joint_state_broadcaster/JointStateBroadcaster
+-      
++
+       mobile_cartesian_velocity_with_ik_example_controller:
+         type: franka_example_controllers/MobileCartesianVelocityWithIkExampleController
+ 
+@@ -24,6 +24,9 @@
+       gravity_compensation_example_controller:
+         type: franka_example_controllers/GravityCompensationExampleController
+ 
++      forward_position_controller:
++        type: position_controllers/JointGroupPositionController
++
+ /**:
+   joint_position_example_controller:
+     ros__parameters:
+@@ -55,7 +58,18 @@
+         - 1.0
+         - 0.5
+ 
+-/**:  
+   mobile_cartesian_velocity_with_ik_example_controller:
+     ros__parameters:
+-      robot_type: "tmrv0_2"
+\ No newline at end of file
++      robot_type: "tmrv0_2"
++
++/**:
++  forward_position_controller:
++    ros__parameters:
++      joints:
++        - fr3_joint1
++        - fr3_joint2
++        - fr3_joint3
++        - fr3_joint4
++        - fr3_joint5
++        - fr3_joint6
++        - fr3_joint7
+diff --git a/franka_gazebo_bringup/launch/gazebo_franka_arm_example_controller.launch.py b/franka_gazebo_bringup/launch/gazebo_franka_arm_example_controller.launch.py
+index 048dccb..93a1a08 100644
+--- a/franka_gazebo_bringup/launch/gazebo_franka_arm_example_controller.launch.py
++++ b/franka_gazebo_bringup/launch/gazebo_franka_arm_example_controller.launch.py
+@@ -70,7 +70,7 @@ def get_robot_description(context: LaunchContext, robot_type, load_gripper, fran
+             'ros2_control': 'true',
+             'gazebo': 'true',
+             'ee_id': franka_hand_str,
+-            'gazebo_effort': 'true',
++            'gazebo_effort': 'false',
+         }
+     )
+ 
+@@ -211,7 +211,11 @@ def generate_launch_description():
+             OnShutdown(
+                 on_shutdown=[
+                     ExecuteProcess(
+-                        cmd=['pkill', '-SIGINT', '-f', 'gz sim'],
++                        cmd=[
++                            'bash', '-c',
++                            'pgid="$(ps -o pgid= -p $$ | tr -d " ")"; '
++                            'pkill -TERM -g "$pgid" -f "ign gazebo|gz sim" || true',
++                        ],
+                         name='gz_sim_graceful_shutdown',
+                     )
+                 ]
